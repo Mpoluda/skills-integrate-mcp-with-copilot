@@ -5,11 +5,14 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 import os
 from pathlib import Path
+import secrets
+import json
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +21,48 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def load_teachers():
+    """Load the demo teacher accounts from the JSON configuration."""
+    teacher_file = current_dir / "teachers.json"
+    if not teacher_file.exists():
+        return {}
+
+    with teacher_file.open("r", encoding="utf-8") as file:
+        data = json.load(file)
+
+    if isinstance(data, dict) and "teachers" in data:
+        data = data["teachers"]
+
+    if isinstance(data, list):
+        return {
+            teacher["username"]: teacher["password"]
+            for teacher in data
+            if "username" in teacher and "password" in teacher
+        }
+    if isinstance(data, dict):
+        return data
+    return {}
+
+
+teachers = load_teachers()
+teacher_sessions = {}
+
+
+def require_teacher(request: Request):
+    session_id = request.cookies.get("teacher_session")
+    if not session_id or session_id not in teacher_sessions:
+        raise HTTPException(
+            status_code=401,
+            detail="Teacher login required"
+        )
+    return teacher_sessions[session_id]
 
 # In-memory activity database
 activities = {
@@ -88,9 +133,43 @@ def get_activities():
     return activities
 
 
+@app.post("/login")
+def login(credentials: LoginRequest, response: Response):
+    if teachers.get(credentials.username) != credentials.password:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    session_id = secrets.token_urlsafe(32)
+    teacher_sessions[session_id] = credentials.username
+    response.set_cookie(
+        key="teacher_session",
+        value=session_id,
+        httponly=True,
+        samesite="lax",
+    )
+    return {"message": "Logged in successfully", "username": credentials.username}
+
+
+@app.post("/logout")
+def logout(request: Request, response: Response):
+    session_id = request.cookies.get("teacher_session")
+    if session_id:
+        teacher_sessions.pop(session_id, None)
+    response.delete_cookie("teacher_session")
+    return {"message": "Logged out successfully"}
+
+
+@app.get("/auth/status")
+def auth_status(request: Request):
+    session_id = request.cookies.get("teacher_session")
+    username = teacher_sessions.get(session_id)
+    return {"authenticated": bool(username), "username": username}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(activity_name: str, email: str, request: Request):
     """Sign up a student for an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,8 +190,10 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(activity_name: str, email: str, request: Request):
     """Unregister a student from an activity"""
+    require_teacher(request)
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
